@@ -58,6 +58,16 @@ EFFECTS = {
     "echo":  {"name": "Yankı", "min": 0.05, "max": 0.8, "step": 0.05, "unit": "sn", "color": (230, 140, 30)},
 }
 BEEP_FREQ = {"clean": 500, "deep": 350, "high": 900, "robot": 650, "echo": 750}
+BEEP_OFF = 300
+# Açık efektler bu sırayla uygulanır: önce ton, sonra robot, en son yankı (yankı efektli sesi tekrarlar)
+CHAIN = ("deep", "high", "robot", "echo")
+# Kalın ve ince ses birbirini iptal eder: biri açılınca diğeri kapanır
+EXCLUSIVE = {"deep": "high", "high": "deep"}
+
+
+def format_level(effect, level):
+    value = f"{level:.2f}" if effect == "echo" else f"{level:+.0f}" if effect in ("deep", "high") else f"{level:.0f}"
+    return f"{value} {EFFECTS[effect]['unit']}"
 
 
 # --------------------------------------------------------------------------- #
@@ -292,8 +302,9 @@ class Engine:
         self.sr = int(cfg["samplerate"])
         self.block = int(cfg["blocksize"])
 
-        # Hotkey thread'i yalnızca bu iki değeri değiştirir; ses thread'i okur.
-        self.effect = "clean"
+        # Hotkey thread'i yalnızca bu değerleri değiştirir; ses thread'i okur.
+        # active: CHAIN sırasında açık efektler; her değişiklikte yeni tuple atanır (atomik).
+        self.active = ()
         self.levels = {k: float(v) for k, v in cfg["levels"].items()}
         self.monitor = False
 
@@ -303,7 +314,8 @@ class Engine:
             "robot": Robot(self.sr),
             "echo": Echo(self.sr),
         }
-        self._last_effect = "clean"
+        self._last_active = frozenset()
+        self.info = []  # başlangıç bilgisi (cihazlar, gecikme); ekran panelinde gösterilir
         self.dsp_errors = 0
 
         self.out_fifo = Fifo(prefill=self.block * 2, capacity=self.block * 8)
@@ -329,20 +341,24 @@ class Engine:
 
     def _input_callback(self, indata, frames, time_info, status):
         x = indata.mean(axis=1) if indata.shape[1] > 1 else indata[:, 0].copy()
-        effect = self.effect
+        active = self.active
         try:
-            if effect != self._last_effect:  # efekt değişti: eski durum/kuyruğu temizle
-                if effect in self.fx:
-                    self.fx[effect].reset()
-                self._last_effect = effect
-            if effect in self.fx:
-                x = self.fx[effect].process(x, self.levels[effect])
+            current = frozenset(active)
+            if current != self._last_active:  # yeni açılan efektlerin eski durum/kuyruğunu temizle
+                for e in current - self._last_active:
+                    self.fx[e].reset()
+                self._last_active = current
+            for e in active:
+                x = self.fx[e].process(x, self.levels[e])
             x = np.clip(x, -1.0, 1.0).astype(np.float32, copy=False)
         except Exception:
             self.dsp_errors += 1  # efekt hata verirse temiz sesle devam et, akış kopmasın
         self.out_fifo.write(x)
         if self.monitor:
             self.mon_fifo.write(x)
+
+    def set_active(self, effects):
+        self.active = tuple(e for e in CHAIN if e in effects)
 
     def start(self):
         cfg = self.cfg
@@ -361,31 +377,34 @@ class Engine:
             s.start()
 
         lat_ms = sum(s.latency * 1000 for s in self.streams) + self.out_fifo.prefill / self.sr * 1000
-        print(f"Giriş : {cfg['input_device']}")
-        print(f"Çıkış : {cfg['output_device']}")
-        print(f"Tahmini gecikme: ~{lat_ms:.0f} ms (pitch efektlerinde +~15 ms)")
+        self.info = [
+            f"Giriş  : {cfg['input_device']}",
+            f"Çıkış  : {cfg['output_device']}",
+            f"Gecikme: ~{lat_ms:.0f} ms (kalın/ince seste +~15 ms)",
+        ]
 
     def set_monitor(self, on):
-        """Monitor akışını açar/kapatır. Ana akışı etkilemez; hata olursa sadece monitor kapalı kalır."""
+        """
+        Monitor akışını açar/kapatır. Ana akışı etkilemez; hata olursa sadece monitor kapalı kalır.
+        Hata mesajını (yoksa None) döndürür.
+        """
         if on and self.monitor_stream is None:
             name = self.cfg["monitor_device"]
             dev = find_device(name, "output") if name else sd.default.device[1]
             if dev is None or dev < 0:
-                print("[Monitor] Cihaz bulunamadı.")
-                return False
+                return "Monitor cihazı bulunamadı."
             try:
                 self.mon_fifo.clear()
                 self.monitor_stream = self._open_output(dev, self.mon_fifo)
                 self.monitor_stream.start()
             except Exception as e:
-                print(f"[Monitor] Açılamadı: {e}")
                 self.monitor_stream = None
-                return False
+                return f"Monitor açılamadı: {e}"
         self.monitor = on
         if not on and self.monitor_stream is not None:
             self._close(self.monitor_stream)
             self.monitor_stream = None
-        return on
+        return None
 
     @staticmethod
     def _close(stream):
@@ -408,11 +427,13 @@ class Engine:
 # Uygulama: kısayollar + tepsi simgesi
 # --------------------------------------------------------------------------- #
 
-def make_icon(effect):
+def make_icon(active, selected):
+    """Tek efekt: onun rengi ve baş harfi. Birden fazla: seçili efektin rengi ve açık efekt sayısı."""
+    effect = selected if active else "clean"
+    letter = EFFECTS[effect]["name"][0] if len(active) <= 1 else str(len(active))
     img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
     draw.ellipse((2, 2, 62, 62), fill=EFFECTS[effect]["color"])
-    letter = EFFECTS[effect]["name"][0]
     try:
         font = ImageFont.truetype("arialbd.ttf", 38)
     except OSError:
@@ -421,83 +442,184 @@ def make_icon(effect):
     return img
 
 
+def enable_ansi():
+    """Windows konsolunda ANSI renk/imleç kodlarını açar (Windows 10+)."""
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_uint32()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+    except Exception:
+        pass
+
+
+GREEN, DIM, RESET = "\x1b[92m", "\x1b[90m", "\x1b[0m"
+CLEAR_LINE, CLEAR_BELOW, HOME = "\x1b[K", "\x1b[J", "\x1b[H"
+HIDE_CURSOR, SHOW_CURSOR, CLEAR_SCREEN = "\x1b[?25l", "\x1b[?25h", "\x1b[2J"
+
+
 class App:
     def __init__(self, cfg):
         self.cfg = cfg
         self.engine = Engine(cfg)
         self.quit_event = threading.Event()
         self.icon = None
+        self.lock = threading.RLock()  # kısayol, tepsi ve ana thread aynı durumu/ekranı kullanır
+        self.on_order = []     # açık efektler, açılma sırasıyla; sonuncusu F6/F7 ile ayarlanır
+        self.status = ""       # panelin altındaki tek satırlık mesaj
+        self.warnings = []     # kaydedilemeyen kısayollar vb.
+        self.panel_active = False
 
-    # --- bildirim ---
+    @property
+    def selected(self):
+        return self.on_order[-1] if self.on_order else None
+
+    # --- durum metni ---
     def describe(self):
-        e = self.engine.effect
-        if e == "clean":
-            return EFFECTS[e]["name"]
-        level = self.engine.levels[e]
-        value = f"{level:.2f}" if e == "echo" else f"{level:+.0f}" if e in ("deep", "high") else f"{level:.0f}"
-        return f"{EFFECTS[e]['name']} ({value} {EFFECTS[e]['unit']})"
+        if not self.on_order:
+            return EFFECTS["clean"]["name"]
+        return " + ".join(f"{EFFECTS[e]['name']} ({format_level(e, self.engine.levels[e])})"
+                          for e in self.engine.active)
 
-    def notify(self, freq):
-        text = self.describe() + ("  [monitor açık]" if self.engine.monitor else "")
-        print(f"[Efekt] {text}")
-        if self.cfg["beep"]:
+    # --- sabit konsol paneli ---
+    def render(self):
+        if not self.panel_active:
+            return
+        hk = self.cfg["hotkeys"]
+        key = lambda action: (hk.get(action) or "-").upper()
+
+        def row(keys, label, detail, on, mark=""):
+            text = f"   {keys:<9} {label:<14} {detail:<16}{mark}"
+            return f"{GREEN}{text}{RESET}" if on else text
+
+        lines = [" ZorTune - gerçek zamanlı ses değiştirici", ""]
+        lines += ["   " + line for line in self.engine.info]
+        lines += ["", f" Kısayollar   {DIM}(yeşil = açık){RESET}"]
+        lines.append(row(key("clean"), "Temiz ses", "hepsini kapatır", not self.on_order))
+        for e in ("deep", "high", "robot", "echo"):
+            mark = f"<- {key('level_down')}/{key('level_up')}" if e == self.selected else ""
+            lines.append(row(key(e), EFFECTS[e]["name"], format_level(e, self.engine.levels[e]),
+                             e in self.on_order, mark))
+        sel = self.selected
+        level = (f"{EFFECTS[sel]['name']}: {format_level(sel, self.engine.levels[sel])}" if sel
+                 else f"{DIM}önce bir efekt açın{RESET}")
+        lines.append(row(f"{key('level_down')}/{key('level_up')}", "Seviye -/+", "", False) + level)
+        lines.append(row(key("monitor"), "Monitor", "açık" if self.engine.monitor else "kapalı",
+                         self.engine.monitor))
+        lines.append("")
+        lines += [f" {DIM}[Uyarı] {w}{RESET}" for w in self.warnings]
+        lines.append(f" {self.status}")
+        lines.append(f" {DIM}Çıkmak için: tepsi simgesi > sağ tık > Çıkış, veya bu pencerede Ctrl+C{RESET}")
+        sys.stdout.write(HOME + "".join(line + CLEAR_LINE + "\n" for line in lines) + CLEAR_BELOW)
+        sys.stdout.flush()
+
+    def refresh(self, beep=None):
+        with self.lock:
+            self.render()
+            if self.icon is not None:
+                try:
+                    self.icon.icon = make_icon(self.on_order, self.selected)
+                    self.icon.title = ("ZorTune - " + self.describe())[:127]  # Windows tooltip sınırı
+                    self.icon.update_menu()
+                except Exception:
+                    pass
+        if beep and self.cfg["beep"]:
             # winsound.Beep bloklar; hotkey thread'ini tutmamak için ayrı thread
-            threading.Thread(target=winsound.Beep, args=(freq, 70), daemon=True).start()
-        if self.icon is not None:
-            try:
-                self.icon.icon = make_icon(self.engine.effect)
-                self.icon.title = "ZorTune - " + text
-                self.icon.update_menu()
-            except Exception:
-                pass
+            threading.Thread(target=winsound.Beep, args=(beep, 70), daemon=True).start()
 
     # --- kısayol işlemleri (keyboard thread'inde çalışır, hızlı olmalı) ---
-    def set_effect(self, effect):
-        if self.engine.effect != effect:  # tuşu basılı tutunca tekrar tekrar sıfırlanmasın
-            self.engine.effect = effect
-            self.notify(BEEP_FREQ[effect])
+    def clear_effects(self):
+        with self.lock:
+            if not self.on_order:
+                return
+            self.on_order.clear()
+            self.engine.set_active(self.on_order)
+            self.status = ""
+        self.refresh(BEEP_FREQ["clean"])
+
+    def toggle_effect(self, effect):
+        with self.lock:
+            if effect in self.on_order:
+                self.on_order.remove(effect)
+                beep = BEEP_OFF
+            else:
+                other = EXCLUSIVE.get(effect)
+                if other in self.on_order:
+                    self.on_order.remove(other)
+                self.on_order.append(effect)
+                beep = BEEP_FREQ[effect]
+            self.engine.set_active(self.on_order)
+            self.status = ""
+        self.refresh(beep)
 
     def change_level(self, direction):
-        e = self.engine.effect
-        if e == "clean":
-            print("[Efekt] Temiz seste ayarlanacak ton yok.")
-            return
-        spec = EFFECTS[e]
-        new = self.engine.levels[e] + direction * spec["step"]
-        new = round(min(spec["max"], max(spec["min"], new)), 3)
-        self.engine.levels[e] = new
-        self.notify(1000 if direction > 0 else 400)
+        with self.lock:
+            e = self.selected
+            if e is None:
+                self.status = "Ayarlanacak efekt yok: önce F2-F5 ile bir efekt açın."
+                beep = None
+            else:
+                spec = EFFECTS[e]
+                new = self.engine.levels[e] + direction * spec["step"]
+                self.engine.levels[e] = round(min(spec["max"], max(spec["min"], new)), 3)
+                self.status = ""
+                beep = 1000 if direction > 0 else 400
+        self.refresh(beep)
 
     def toggle_monitor(self):
-        on = self.engine.set_monitor(not self.engine.monitor)
-        print(f"[Monitor] {'Açık' if on else 'Kapalı'}")
-        if self.cfg["beep"]:
-            threading.Thread(target=winsound.Beep, args=(1200 if on else 300, 70), daemon=True).start()
-        if self.icon is not None:
-            self.icon.update_menu()
+        with self.lock:
+            error = self.engine.set_monitor(not self.engine.monitor)
+            self.status = error or ""
+        self.refresh(1200 if self.engine.monitor else BEEP_OFF)
+
+    @staticmethod
+    def _once_per_press(hotkey, func):
+        """
+        Aç/kapa tuşu basılı tutulunca Windows'un otomatik tekrarı efekti yanıp söndürmesin:
+        bir basış = bir tetik. Kısayolun son tuşu bırakılınca tekrar tetiklenebilir olur.
+        """
+        scan_codes = {sc for key in keyboard.parse_hotkey(hotkey)[-1] for sc in key}
+        held = threading.Event()
+
+        def on_press():
+            if not held.is_set():
+                held.set()
+                func()
+
+        def on_event(event):
+            if event.event_type == keyboard.KEY_UP and event.scan_code in scan_codes:
+                held.clear()
+
+        keyboard.hook(on_event)
+        return on_press
 
     def register_hotkeys(self):
         hk = self.cfg["hotkeys"]
         actions = {
-            "clean": lambda: self.set_effect("clean"),
-            "deep": lambda: self.set_effect("deep"),
-            "high": lambda: self.set_effect("high"),
-            "robot": lambda: self.set_effect("robot"),
-            "echo": lambda: self.set_effect("echo"),
-            "level_down": lambda: self.change_level(-1),
-            "level_up": lambda: self.change_level(+1),
-            "monitor": self.toggle_monitor,
+            "clean": (self.clear_effects, True),
+            "deep": (lambda: self.toggle_effect("deep"), True),
+            "high": (lambda: self.toggle_effect("high"), True),
+            "robot": (lambda: self.toggle_effect("robot"), True),
+            "echo": (lambda: self.toggle_effect("echo"), True),
+            "level_down": (lambda: self.change_level(-1), False),  # basılı tutunca tekrar etsin
+            "level_up": (lambda: self.change_level(+1), False),
+            "monitor": (self.toggle_monitor, True),
         }
-        for action, func in actions.items():
+        for action, (func, once) in actions.items():
             key = hk.get(action)
             if not key:
                 continue
             try:
-                # suppress=False: tuş oyuna da iletilir
+                if once:
+                    func = self._once_per_press(key, func)
+                # suppress=False: tuş oyuna da iletilir.
+                # Not: trigger_on_release=True kullanılamaz; keyboard 0.13.5'te tek tuşlu kısayollarda
+                # bırakma olayı eşleşmediği için hiç tetiklenmiyor.
                 keyboard.add_hotkey(key, func, suppress=False)
-                print(f"  {key.upper():<10} {action}")
             except (ValueError, ImportError) as e:
-                print(f"  [Uyarı] '{key}' kısayolu kaydedilemedi: {e}")
+                self.warnings.append(f"'{key}' kısayolu ({action}) kaydedilemedi: {e}")
 
     # --- tepsi ---
     def run_tray(self):
@@ -507,14 +629,17 @@ class App:
                              checked=lambda item: self.engine.monitor),
             pystray.MenuItem("Çıkış", lambda: self.quit_event.set()),
         )
-        self.icon = pystray.Icon("ZorTune", make_icon("clean"), "ZorTune - Temiz ses", menu)
+        self.icon = pystray.Icon("ZorTune", make_icon([], None), "ZorTune - Temiz ses", menu)
         self.icon.run()
 
     def run(self):
         self.engine.start()
-        print("\nKısayollar:")
         self.register_hotkeys()
-        print("\nÇalışıyor. Çıkmak için tepsi simgesine sağ tık > Çıkış veya bu pencerede Ctrl+C.\n")
+
+        enable_ansi()
+        sys.stdout.write(CLEAR_SCREEN + HIDE_CURSOR)
+        self.panel_active = True
+        self.refresh()
 
         # Tepsi kendi thread'inde; ana thread yalnızca çıkışı bekler (Ctrl+C'ye cevap verebilsin diye)
         threading.Thread(target=self.run_tray, daemon=True).start()
@@ -527,11 +652,14 @@ class App:
             self.shutdown()
 
     def shutdown(self):
-        print("Kapatılıyor...")
         try:
             keyboard.unhook_all()
         except Exception:
             pass
+        with self.lock:
+            self.panel_active = False
+            sys.stdout.write(SHOW_CURSOR)
+        print("\nKapatılıyor...")
         if self.icon is not None:
             try:
                 self.icon.stop()
@@ -543,6 +671,10 @@ class App:
 
 
 def main():
+    try:  # konsol kodlaması bir karakteri desteklemezse çökmek yerine '?' yazsın
+        sys.stdout.reconfigure(errors="replace")
+    except Exception:
+        pass
     cfg = load_config()
     if "--setup" in sys.argv or not cfg["input_device"] or not cfg["output_device"]:
         setup_devices(cfg)

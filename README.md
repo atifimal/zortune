@@ -44,19 +44,28 @@ To change devices later: `.venv\Scripts\python.exe zortune.py --setup`
 
 ## 4. Hotkeys (global, work while a game is focused)
 
+Effects are **toggles** and can be combined (e.g. deep voice + echo, robot + deep voice):
+
 | Key | Action |
 |-----|--------|
-| F1 | Effect off (clean voice) |
-| F2 | Deep voice (pitch down) |
-| F3 | High voice (pitch up) |
-| F4 | Robot |
-| F5 | Echo |
-| F6 / F7 | Decrease / increase the active effect's level |
+| F1 | All effects off (clean voice) |
+| F2 | Toggle deep voice (pitch down) |
+| F3 | Toggle high voice (pitch up) |
+| F4 | Toggle robot |
+| F5 | Toggle echo |
+| F6 / F7 | Decrease / increase the level of the most recently enabled effect |
 | F8 | Toggle monitor (hear yourself in your headphones) |
 
+Deep and high voice cancel each other out, so enabling one turns the other off. Active effects are
+applied in a fixed order: pitch → robot → echo (so the echo repeats the already-processed voice).
+
 What F6/F7 change: semitones for deep/high voice, modulation frequency for robot, delay time for echo.
-Every change plays a short beep and is printed to the console; the tray icon's color/letter and its
-tooltip show the active effect. Right-click the tray icon → **Çıkış** (Exit) to quit.
+The effect F6/F7 currently controls is marked with `<- F6/F7` and its value is shown next to the F6/F7 row.
+
+The console shows a fixed status panel instead of scrolling log lines: active effects and the monitor are
+highlighted in green. Every change also plays a short beep; the tray icon shows the active effect's
+color/letter (or the number of active effects when several are on), and its tooltip lists them.
+Right-click the tray icon → **Çıkış** (Exit) to quit.
 
 Keys are passed through to the game (not blocked). If F1–F8 are bound to something in your game,
 change the hotkeys.
